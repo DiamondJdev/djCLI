@@ -389,12 +389,7 @@ export const yourCommand = new Command('your-command')
 
 ## Planned Commands
 
-- [ ] `dj docker` — Common Docker operations
-- [ ] `dj test` — Smart test filtering across frameworks
-- [ ] `dj update` — Self-update mechanism
-- [ ] `dj precommit` - Precheck workflow before git commiting
-- [ ] Shell completion (bash, zsh, fish)
-- [ ] Plugin system for user-defined commands
+See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Changelog
 
