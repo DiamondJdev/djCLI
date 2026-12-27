@@ -1,4 +1,5 @@
 import { spawnSync } from "child_process";
+import { createHash } from "crypto";
 import chalk from "chalk";
 import type { ComposeConfig } from "./compose.js";
 import type { Host } from "./config.js";
@@ -9,17 +10,22 @@ import { currentRelease, recordRelease, replaceRelease } from "./rollout.js";
 const URL_TRIES = 10;
 const URL_WAIT_MS = 3000;
 
-function docker(args: string[], opts: { input?: string; env?: NodeJS.ProcessEnv } = {}): void {
+function docker(args: string[], opts: { input?: string } = {}): void {
   const r = spawnSync("docker", args, { stdio: [opts.input === undefined ? "ignore" : "pipe", "inherit", "inherit"], ...opts });
   if (r.error) throw r.error;
   if (r.status !== 0) throw new Error(`docker ${args[0]} failed. Nothing on the host changed.`);
 }
 
-function inspectImage(image: string): { id: string; arch: string } {
-  const r = spawnSync("docker", ["image", "inspect", "-f", "{{.Id}} {{.Architecture}}", image], { encoding: "utf-8" });
+/** The tag comes from the image's content. Its id also covers build times, so it changes on every build. */
+export function contentTag(image: { Config: unknown; RootFS: unknown }): string {
+  return createHash("sha256").update(JSON.stringify([image.Config, image.RootFS])).digest("hex").slice(0, 12);
+}
+
+function inspectImage(image: string): { tag: string; arch: string } {
+  const r = spawnSync("docker", ["image", "inspect", image], { encoding: "utf-8" });
   if (r.status !== 0) throw new Error(`docker can't find ${image} after building it`);
-  const [id, arch] = r.stdout.trim().split(" ");
-  return { id, arch };
+  const [found] = JSON.parse(r.stdout);
+  return { tag: contentTag(found), arch: found.Architecture };
 }
 
 /** Builds with compose itself, so build args, contexts and secrets work as they do locally. */
@@ -31,13 +37,12 @@ function buildAndPush(host: Host, name: string, raw: ComposeConfig, arch: string
     built.map(([service, s]) => [service, { build: s.build, image: `${repository(service)}:build`, platform: `linux/${arch}` }]),
   );
   const file = JSON.stringify({ ...raw, services });
-  docker(["compose", "-p", `dj-${name}`, "-f", "-", "build"], { input: file, env: { ...process.env, BUILDX_NO_DEFAULT_ATTESTATIONS: "1" } });
+  docker(["compose", "-p", `dj-${name}`, "-f", "-", "build"], { input: file });
   return Object.fromEntries(
     built.map(([service]) => {
-      const { id, arch: got } = inspectImage(`${repository(service)}:build`);
+      const { tag, arch: got } = inspectImage(`${repository(service)}:build`);
       if (got !== arch) throw new Error(`${service} was built for ${got}, but ${host.name} needs ${arch}`);
-      // Tagged by content: building the same source again changes nothing on the host.
-      const image = `${repository(service)}:${id.replace("sha256:", "").slice(0, 12)}`;
+      const image = `${repository(service)}:${tag}`;
       docker(["tag", `${repository(service)}:build`, image]);
       docker(["push", "--quiet", image]);
       return [service, image];
