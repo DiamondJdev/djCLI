@@ -1,12 +1,16 @@
-import { execFileSync } from "child_process";
 import { randomUUID } from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 
-export type DeployTarget = { host: string; command: string };
+/** A k3s machine dj can deploy to. `ssh` must have passwordless sudo there. */
+export type HostConfig = { ssh: string; domain: string; registry: string };
+export type Host = HostConfig & { name: string };
+export type Hosts = Record<string, HostConfig>;
 
-const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]*$/;
-const COMMAND_RE = /^[A-Za-z0-9_./][A-Za-z0-9_./-]*$/;
+const NAME_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
+const SSH_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]*$/;
+const DOMAIN_RE = /^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]+$/;
+const REGISTRY_RE = /^[a-z0-9][a-z0-9.-]*(:\d+)?$/;
 
 export function repoKey(remoteUrl: string): string {
   return remoteUrl
@@ -18,22 +22,17 @@ export function repoKey(remoteUrl: string): string {
     .replace(/\/+$/, "");
 }
 
-export function currentRepoKey(): string {
-  try {
-    const url = execFileSync("git", ["remote", "get-url", "origin"], {
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    return repoKey(url);
-  } catch {
-    throw new Error('dj deploy needs a git repo with an "origin" remote.');
+export function validateHost(name: string, h: HostConfig): HostConfig {
+  const checks: [string, unknown, RegExp][] = [
+    ["host name", name, NAME_RE],
+    ["ssh host", h?.ssh, SSH_RE],
+    ["domain", h?.domain, DOMAIN_RE],
+    ["registry", h?.registry, REGISTRY_RE],
+  ];
+  for (const [label, value, re] of checks) {
+    if (typeof value !== "string" || !re.test(value)) throw new Error(`Invalid ${label} "${value}"`);
   }
-}
-
-export function validateTarget(t: DeployTarget): DeployTarget {
-  if (typeof t.host !== "string" || !HOST_RE.test(t.host)) throw new Error(`Invalid host "${t.host}"`);
-  if (typeof t.command !== "string" || !COMMAND_RE.test(t.command)) throw new Error(`Invalid command "${t.command}"`);
-  return t;
+  return { ssh: h.ssh, domain: h.domain, registry: h.registry };
 }
 
 const configPath = (home: string): string => path.join(home, ".dj", "config.json");
@@ -50,17 +49,15 @@ function readConfig(home: string): Record<string, unknown> {
   }
 }
 
-const deploySection = (config: Record<string, unknown>): Record<string, DeployTarget> =>
-  (config.deploy as Record<string, DeployTarget> | undefined) ?? {};
-
-export function readTarget(home: string, key: string): DeployTarget | undefined {
-  const t = deploySection(readConfig(home))[key];
-  return t === undefined ? undefined : validateTarget(t);
+export function readHosts(home: string): Hosts {
+  const saved = (readConfig(home).deployHosts ?? {}) as Hosts;
+  return Object.fromEntries(Object.entries(saved).map(([name, h]) => [name, validateHost(name, h)]));
 }
 
-export function writeTarget(home: string, key: string, t: DeployTarget): void {
-  const config = readConfig(home);
-  const next = { ...config, deploy: { ...deploySection(config), [key]: validateTarget(t) } };
+export function writeHost(home: string, name: string, host: HostConfig): void {
+  // `deploy` held the retired bt-deploy targets. Nothing reads it any more.
+  const { deploy: _retired, ...config } = readConfig(home);
+  const next = { ...config, deployHosts: { ...readHosts(home), [name]: validateHost(name, host) } };
   const file = configPath(home);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temporary = `${file}.${randomUUID()}.tmp`;
@@ -70,4 +67,15 @@ export function writeTarget(home: string, key: string, t: DeployTarget): void {
   } finally {
     fs.rmSync(temporary, { force: true });
   }
+}
+
+export function pickHost(hosts: Hosts, name?: string): Host {
+  const names = Object.keys(hosts);
+  if (names.length === 0) {
+    throw new Error("No deploy host yet. Run: dj deploy host add <name> --ssh <host> --domain <domain> --registry <host:port>");
+  }
+  if (!name && names.length > 1) throw new Error(`Choose a host with --host: ${names.join(", ")}`);
+  const picked = name ?? names[0];
+  if (!Object.hasOwn(hosts, picked)) throw new Error(`No host "${picked}". Known hosts: ${names.join(", ")}`);
+  return { name: picked, ...hosts[picked] };
 }

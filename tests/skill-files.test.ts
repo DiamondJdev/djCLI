@@ -35,8 +35,8 @@ describe("dj-deploy skill file", () => {
     for (const c of deployCommand.commands) expect(md()).toContain(`\`dj deploy ${c.name()}\``);
   });
 
-  it("names every setup option", () => {
-    const setup = deployCommand.commands.find((c) => c.name() === "setup")!;
-    for (const o of setup.options) expect(md()).toContain(o.long!);
+  it("names every option except help", () => {
+    const all = deployCommand.commands.flatMap((c) => [c, ...c.commands]).flatMap((c) => c.options);
+    for (const o of all) expect(md()).toContain(o.long!);
   });
 });
