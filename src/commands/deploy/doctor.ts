@@ -22,7 +22,7 @@ export type Facts = { node: string; arch: string };
 export type Report = { sections: Section[]; facts?: Facts; project?: { raw: ComposeConfig; project: Project; source: string } };
 type Named = { name: string; namespace?: string; labels?: Record<string, string>; annotations?: Record<string, string | undefined> };
 export type NamespaceObject = { metadata: Named };
-export type IngressObject = { metadata: Named; spec?: { rules?: { host?: string }[] } };
+export type IngressObject = { metadata: Named; spec?: { rules?: { host?: string }[]; routes?: { match?: string }[] } };
 
 /** One SSH call that only reads. $1 is the registry. It stops early when later answers would mean nothing. */
 const PROBE_SCRIPT = `
@@ -96,6 +96,9 @@ function localChecks(): Check[] {
   ];
 }
 
+/** True when the request reached Traefik and no app uses that hostname. */
+export const isUnrouted = async (res: Response): Promise<boolean> => res.status === 404 && (await res.text()).trim() === TRAEFIK_404;
+
 const get = (url: string) => fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), redirect: "manual" });
 
 async function registryCheck(host: Host): Promise<Check> {
@@ -111,13 +114,12 @@ async function registryCheck(host: Host): Promise<Check> {
 }
 
 async function domainCheck(host: Host): Promise<Check> {
-  const fix = `Point *.${host.domain} at this host's Traefik. Apps would run, but have no public address`;
+  const fix = `Point *.${host.domain} at this host's Traefik, or check this machine's internet connection`;
   try {
     const res = await get(`https://dj-doctor.${host.domain}/`);
-    const routed = res.status === 404 && (await res.text()).trim() === TRAEFIK_404;
-    return c(routed ? "ok" : "warn", "web address", routed ? `*.${host.domain} reaches Traefik` : `*.${host.domain} answered ${res.status}`, fix);
+    return must(await isUnrouted(res), "web address", `*.${host.domain} reaches Traefik`, `*.${host.domain} answered ${res.status}, not Traefik's 404`, fix);
   } catch {
-    return c("warn", "web address", `can't reach *.${host.domain} over HTTPS`, fix);
+    return c("fail", "web address", `can't reach *.${host.domain} over HTTPS`, fix);
   }
 }
 
@@ -145,7 +147,7 @@ export function ownershipProblem(
   ingresses: IngressObject[],
   adopt = false,
 ): string | null {
-  const clash = ingresses.find((i) => i.metadata.namespace !== p.name && i.spec?.rules?.some((r) => r.host === p.host));
+  const clash = ingresses.find((i) => i.metadata.namespace !== p.name && (i.spec?.rules?.some((r) => r.host === p.host) || i.spec?.routes?.some((r) => r.match?.includes(`\`${p.host}\``))));
   if (clash) return `${p.host} already belongs to ${clash.metadata.namespace}/${clash.metadata.name}. Set x-dj.name in compose.deploy.yaml to a free name`;
   if (!namespace) return null;
   if (namespace.metadata.labels?.[PROJECT_LABEL] !== p.name) {
@@ -158,18 +160,31 @@ export function ownershipProblem(
 
 export function checkOwnership(host: Host, name: string, source: string, adopt = false): string | null {
   const namespace = getJson<NamespaceObject>(host, ["namespace", name]);
-  const ingresses = getJson<{ items: IngressObject[] }>(host, ["ingress", "-A"])?.items ?? [];
+  // Traefik serves both kinds.
+  const ingresses = ["ingress", "ingressroutes.traefik.io"].flatMap((kind) => getJson<{ items: IngressObject[] }>(host, [kind, "-A"])?.items ?? []);
   return ownershipProblem({ name, host: `${name}.${host.domain}`, source }, namespace, ingresses, adopt);
 }
 
-function checkFolder(host: Host, dir: string, facts: Facts | undefined, adopt: boolean): Pick<Report, "project"> & { checks: Check[] } {
+/** A name can also be taken outside the cluster, by its own DNS record or tunnel route. */
+async function checkAddress(host: Host, name: string): Promise<string | null> {
+  if (getJson(host, ["namespace", name])) return null; // ours: checkOwnership passed
+  const url = `https://${name}.${host.domain}/`;
+  try {
+    const res = await get(url);
+    return (await isUnrouted(res)) ? null : `${url} already answers (${res.status}). Set x-dj.name in compose.deploy.yaml to a free name`;
+  } catch (err) {
+    return `Can't check that ${url} is free: ${(err as Error).message}`;
+  }
+}
+
+async function checkFolder(host: Host, dir: string, facts: Facts | undefined, adopt: boolean): Promise<Pick<Report, "project"> & { checks: Check[] }> {
   try {
     const { raw, config } = loadCompose(dir);
     const project = toProject(config);
     const source = projectSource(dir);
     const problems = checkProject(project, facts?.arch);
     if (problems.length) return { checks: problems.map((p) => c("fail", "compose", p)) };
-    const taken = facts ? checkOwnership(host, project.name, source, adopt) : null;
+    const taken = facts ? (checkOwnership(host, project.name, source, adopt) ?? (await checkAddress(host, project.name))) : null;
     if (taken) return { checks: [c("fail", "name", taken)] };
     const detail = facts ? `will be https://${project.name}.${host.domain}` : `${project.name}, not checked against the host`;
     return { checks: [c("ok", "compose", "can be deployed"), c(facts ? "ok" : "warn", "name", detail)], project: { raw, project, source } };
@@ -183,7 +198,7 @@ export async function diagnose(host: Host, dir: string | null, adopt = false): P
   const local: Section = { title: "This machine", checks: localChecks() };
   const { section, facts } = await checkHost(host);
   if (dir === null) return { sections: [local, section], facts };
-  const { checks, project } = checkFolder(host, dir, facts, adopt);
+  const { checks, project } = await checkFolder(host, dir, facts, adopt);
   return { sections: [local, section, { title: "This project", checks }], facts, project };
 }
 

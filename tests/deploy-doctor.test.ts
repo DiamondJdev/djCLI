@@ -67,4 +67,9 @@ describe("ownershipProblem", () => {
   it("refuses a hostname another app already serves", () => {
     expect(ownershipProblem(p, null, [ingress("default")], true)).toMatch(/default\/old/);
   });
+  it("refuses a hostname served by a Traefik IngressRoute", () => {
+    const route = { metadata: { namespace: "prod", name: "blog" }, spec: { routes: [{ match: "Host(`demo.diamondjdev.me`) && PathPrefix(`/`)" }] } };
+    expect(ownershipProblem(p, null, [route])).toMatch(/prod\/blog/);
+    expect(ownershipProblem(p, null, [{ ...route, spec: { routes: [{ match: "Host(`x-demo.diamondjdev.me`)" }] } }])).toBeNull();
+  });
 });

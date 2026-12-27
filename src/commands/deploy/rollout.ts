@@ -31,7 +31,8 @@ const POLL_MS = 2000;
 /** The Pi took 3m49s to pull a 0.73 GB image, so downloads get a long limit and starting gets a short one. */
 const PULL_LIMIT_MS = 10 * 60_000;
 const START_LIMIT_MS = 2 * 60_000;
-const PRUNED_KINDS = "deployment,service,secret,configmap,ingress";
+const PRUNED_KINDS = "deployment,service,secret,ingress";
+const FAILURE_LOG_LINES = 30;
 const CURRENT = "dj-release-current";
 const PREVIOUS = "dj-release-previous";
 
@@ -93,7 +94,7 @@ function apply(host: Host, items: Item[], namespace?: string): void {
 }
 
 /** Applies a release in start order, then removes what it no longer has. Volumes are never removed. */
-export async function activate(host: Host, project: string, r: Release, log: (message: string) => void): Promise<RolloutState> {
+async function activate(host: Host, project: string, r: Release, log: (message: string) => void): Promise<RolloutState> {
   const isPod = (i: Item) => i.kind === "Deployment";
   apply(host, r.items.filter((i) => i.kind === "Namespace"));
   apply(host, r.items.filter((i) => i.kind !== "Namespace" && !isPod(i)), project);
@@ -106,6 +107,38 @@ export async function activate(host: Host, project: string, r: Release, log: (me
   const old = `${PROJECT_LABEL}=${project},${RELEASE_LABEL}!=${r.id}`;
   kubectl(host, ["delete", PRUNED_KINDS, "-n", project, "-l", old, "--ignore-not-found"]);
   return { state: "ready" };
+}
+
+function failureLogs(host: Host, project: string, r: Release, service: string): string {
+  const deployment = r.items.find((i) => i.kind === "Deployment" && i.metadata.name === service);
+  const spec = (deployment?.spec as KubeObject["spec"])?.template?.metadata?.labels?.[SPEC_LABEL];
+  try {
+    return kubectl(host, ["logs", "-n", project, "-l", `app=${service},${SPEC_LABEL}=${spec}`, `--tail=${FAILURE_LOG_LINES}`]).trim();
+  } catch (err) {
+    return (err as Error).message;
+  }
+}
+
+/** Runs activate and turns every way it can go wrong into one message, or null when the release is up. */
+async function tryRelease(host: Host, project: string, r: Release, log: (message: string) => void): Promise<string | null> {
+  try {
+    const result = await activate(host, project, r, log);
+    if (result.state !== "failed") return null;
+    console.error(`${failureLogs(host, project, r, result.service)}\n`);
+    return `${result.service} ${result.reason}.`;
+  } catch (err) {
+    return (err as Error).message;
+  }
+}
+
+/** Switches a project to `next`. If that fails in any way, puts `live` back and throws. */
+export async function replaceRelease(host: Host, project: string, next: Release, live: Release | null, log: (message: string) => void): Promise<void> {
+  const problem = await tryRelease(host, project, next, log);
+  if (!problem) return;
+  if (!live) throw new Error(`${problem}\nNo release was live before, so nothing is live now. Fix it and run dj deploy up again.`);
+  log(`Putting release ${live.id} back ...`);
+  const again = await tryRelease(host, project, live, log);
+  throw new Error(`${problem}\n${again ? `Release ${live.id} didn't come back either: ${again} Run: dj deploy status` : `Release ${live.id} is live again.`}`);
 }
 
 /** Releases hold env values, so they are stored as Secrets, which k3s can encrypt. */

@@ -45,6 +45,7 @@ services:
 - Values from `env_file` and `environment` are sent as they are on this machine. Replace development values, such as `localhost` addresses, here.
 - Never write a secret in this file. Keep it in the git-ignored env file and refer to it as `${NAME}`.
 - Named volumes keep their data across deploys. Everything else a container writes is lost.
+- A new named volume starts empty, even if the image has files in that folder.
 - Read-only single files, such as a database init script, are shipped. Folders and writable mounts are not.
 - Each service gets 512 MB of memory. Raise it with `mem_limit: 1g`.
 - One-shot services, such as migrations, aren't supported. Run them in the app's `command` before it starts.

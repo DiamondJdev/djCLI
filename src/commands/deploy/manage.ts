@@ -3,7 +3,7 @@ import { getJson, kubectl } from "./cluster.js";
 import { loadCompose, projectSource, toProject } from "./compose.js";
 import type { Host } from "./config.js";
 import { checkOwnership } from "./doctor.js";
-import { activate, currentRelease, previousRelease, recordRelease, type StoredRelease } from "./rollout.js";
+import { currentRelease, previousRelease, recordRelease, replaceRelease, type StoredRelease } from "./rollout.js";
 import { urlStatus } from "./up.js";
 
 /** The deployed project for this folder. Refuses one that was deployed from somewhere else. */
@@ -42,8 +42,7 @@ export async function rollback(host: Host, dir: string): Promise<void> {
   const { name, current } = deployed(host, dir);
   const previous = previousRelease(host, name);
   if (!previous || !current) throw new Error(`${name} has no earlier release to go back to.`);
-  const result = await activate(host, name, previous, (m) => console.log(chalk.dim(m)));
-  if (result.state === "failed") throw new Error(`Release ${previous.id} didn't start: ${result.service} ${result.reason}. Run: dj deploy logs`);
+  await replaceRelease(host, name, previous, current, (m) => console.log(chalk.dim(m)));
   recordRelease(host, name, previous, current);
   console.log(chalk.green(`Release ${previous.id} (from ${previous.at}) is live: ${previous.url}`));
   console.log(chalk.dim("Data in volumes and databases was not rolled back."));
@@ -53,10 +52,11 @@ export function down(host: Host, dir: string, deleteData: boolean): void {
   const { name } = deployed(host, dir);
   const volumes = getJson<{ items: { metadata: { name: string } }[] }>(host, ["pvc", "-n", name])?.items.map((v) => v.metadata.name) ?? [];
   if (deleteData || volumes.length === 0) {
+    console.log(chalk.dim(`Removing ${name}. This can take a minute or two ...`));
     kubectl(host, ["delete", "namespace", name]);
     console.log(`Removed ${name}${volumes.length ? ` and its data (${volumes.join(", ")})` : ""} from ${host.name}.`);
     return;
   }
-  kubectl(host, ["delete", "deployment,service,ingress,configmap,secret,networkpolicy", "-n", name, "--all"]);
+  kubectl(host, ["delete", "deployment,service,ingress,secret,networkpolicy", "-n", name, "--all"]);
   console.log(`Stopped ${name}. Its data is kept (${volumes.join(", ")}). "dj deploy up" brings it back, "dj deploy down --delete-data" erases it.`);
 }

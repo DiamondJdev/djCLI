@@ -1,15 +1,13 @@
 import { spawnSync } from "child_process";
 import chalk from "chalk";
-import { kubectl } from "./cluster.js";
 import type { ComposeConfig } from "./compose.js";
 import type { Host } from "./config.js";
-import { diagnose, hasFailure, printSections } from "./doctor.js";
+import { diagnose, hasFailure, isUnrouted, printSections } from "./doctor.js";
 import { render } from "./render.js";
-import { activate, currentRelease, recordRelease } from "./rollout.js";
+import { currentRelease, recordRelease, replaceRelease } from "./rollout.js";
 
 const URL_TRIES = 10;
 const URL_WAIT_MS = 3000;
-const FAILURE_LOG_LINES = 30;
 
 function docker(args: string[], opts: { input?: string; env?: NodeJS.ProcessEnv } = {}): void {
   const r = spawnSync("docker", args, { stdio: [opts.input === undefined ? "ignore" : "pipe", "inherit", "inherit"], ...opts });
@@ -50,7 +48,7 @@ function buildAndPush(host: Host, name: string, raw: ComposeConfig, arch: string
 export async function urlStatus(url: string): Promise<{ up: boolean; detail: string }> {
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(8000), redirect: "manual" });
-    const unrouted = res.status === 404 && (await res.text()).trim() === "404 page not found";
+    const unrouted = await isUnrouted(res);
     return { up: res.status < 500 && !unrouted, detail: unrouted ? "404, not routed yet" : String(res.status) };
   } catch (err) {
     return { up: false, detail: (err as Error).message };
@@ -66,14 +64,6 @@ async function waitForUrl(url: string): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, URL_WAIT_MS));
   }
   throw new Error(`The app is running, but ${url} doesn't answer (${last}). Run: dj deploy doctor`);
-}
-
-function failureLogs(host: Host, project: string, service: string): string {
-  try {
-    return kubectl(host, ["logs", "-n", project, `deployment/${service}`, `--tail=${FAILURE_LOG_LINES}`]).trim();
-  } catch (err) {
-    return (err as Error).message;
-  }
 }
 
 export async function up(host: Host, dir: string, opts: { dryRun?: boolean; adopt?: boolean }): Promise<void> {
@@ -95,15 +85,7 @@ export async function up(host: Host, dir: string, opts: { dryRun?: boolean; adop
   const images = buildAndPush(host, project.name, raw, facts.arch);
   const release = render(project, { ...base, images });
   const last = currentRelease(host, project.name);
-  const result = await activate(host, project.name, release, log);
-  if (result.state === "failed") {
-    console.error(`${failureLogs(host, project.name, result.service)}\n`);
-    const failed = `${result.service} ${result.reason}.`;
-    if (!last) throw new Error(`${failed} This was the first release, so nothing is live. Fix it and run dj deploy up again.`);
-    log(`Putting release ${last.id} back ...`);
-    const restored = await activate(host, project.name, last, log);
-    throw new Error(`${failed} ${restored.state === "ready" ? `Release ${last.id} is live again.` : `Release ${last.id} didn't come back either. Run: dj deploy status`}`);
-  }
+  await replaceRelease(host, project.name, release, last, log);
   // Deploying the same release twice must not lose the one to roll back to.
   if (last?.id !== release.id) recordRelease(host, project.name, { ...release, at: new Date().toISOString() }, last);
   await waitForUrl(release.url);

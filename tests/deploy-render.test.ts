@@ -52,7 +52,22 @@ describe("checkProject", () => {
     ["one-shot job", { api: { ...api, depends_on: { db: { condition: "service_completed_successfully" } } }, db }, /db: one-shot/],
     ["several candidates", { api, web: api }, /which service is public.*api, web.*x-dj/],
     ["several ports", { api: { ...api, ports: [{ target: 1 }, { target: 2 }] } }, /which port.*x-dj/],
+    ["a job that ends", { api, job: { image: "x", restart: "no" } }, /job: restart/],
+    ["volume subpath", { api: { ...api, volumes: [{ type: "volume", source: "a", target: "/d", volume: { subpath: "x" } }] } }, /subpath/],
+    ["unusable volume name", { api: { ...api, volumes: [{ type: "volume", source: "z_", target: "/d" }] } }, /volume name "z_"/],
+    ["container_name others may use", { api: { ...api, container_name: "my-web" } }, /container_name/],
+    ["network alias", { api: { ...api, networks: { default: { aliases: ["api.local"] } } } }, /alias/],
+    ["traefik label", { api: { ...api, labels: { "traefik.http.middlewares.a": "x" } } }, /traefik/],
   ])("refuses %s", (_name, services, message) => expect(problems(services)).toMatch(message));
+
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    ["external", { pg_data: { external: true } }, /pg_data.*external/],
+    ["host-backed", { pg_data: { driver_opts: { device: "/srv" } } }, /pg_data.*driver/],
+    ["colliding", { "pg_data": {}, "pg-data": {} }, /pg_data.*pg-data/],
+  ])("refuses %s volumes", (_name, volumes, message) => expect(problems({ api, db }, { volumes })).toMatch(message));
+
+  it("accepts harmless defaults compose adds", () =>
+    expect(problems({ api: { ...api, container_name: "api", networks: { default: null }, restart: "unless-stopped" } })).toBe(""));
 
   it.each(["default", "kube-system", "My_App", "a.b"])("refuses the project name %s", (name) =>
     expect(problems({ api }, { "x-dj": { name } })).toMatch(/name/));
@@ -106,19 +121,49 @@ describe("render", () => {
   it("stops the old pod before starting the new one when there is a volume", () => {
     const r = rendered({ api, db });
     expect((find(r, "Deployment", "db").spec as any).strategy).toEqual({ type: "Recreate" });
-    expect((find(r, "Deployment", "api").spec as any).strategy).toBeUndefined();
+    expect((find(r, "Deployment", "api").spec as any).strategy.rollingUpdate).toEqual({ maxSurge: 1, maxUnavailable: 0 });
     expect(find(r, "PersistentVolumeClaim").metadata.name).toBe("pg-data");
   });
 
-  it("ships a small read-only file", () => {
-    const mount = { type: "bind" as const, source: path.join(dir, "init.sh"), target: "/docker-entrypoint-initdb.d/init.sh", read_only: true };
+  it("ships a small read-only file as a Secret, byte for byte", () => {
+    const bytes = Buffer.from([0xff, 0xfe, 0x00, 0x01]);
+    fs.writeFileSync(path.join(dir, "key.p12"), bytes);
+    const mount = { type: "bind" as const, source: path.join(dir, "key.p12"), target: "/run/key.p12", read_only: true };
     expect(problems({ api, db: { ...db, volumes: [mount] } })).toBe("");
-    expect(find(rendered({ api, db: { ...db, volumes: [mount] } }), "ConfigMap").data).toEqual({ "init.sh": "echo hi" });
+    const r = rendered({ api, db: { ...db, volumes: [mount] } });
+    expect(r.items.filter((i) => i.kind === "ConfigMap")).toEqual([]);
+    const file = r.items.find((i) => i.data?.["key.p12"])!;
+    expect(file.kind).toBe("Secret");
+    expect(Buffer.from(file.data!["key.p12"], "base64")).toEqual(bytes);
+  });
+
+  const container = (r: ReturnType<typeof render>, name: string) => (find(r, "Deployment", name).spec as any).template.spec.containers[0];
+
+  it("keeps a read-only volume read-only", () => {
+    const r = rendered({ api: { ...api, volumes: [{ type: "volume", source: "pg_data", target: "/d", read_only: true }] } });
+    expect(container(r, "api").volumeMounts[0].readOnly).toBe(true);
+  });
+
+  it("never requests more memory than the limit", () => {
+    expect(container(rendered({ api: { ...api, mem_limit: "67108864" } }), "api").resources).toMatchObject({
+      requests: { memory: "67108864" },
+      limits: { memory: "67108864" },
+    });
+  });
+
+  it("makes a service without a healthcheck stay up before it counts as started", () => {
+    const r = rendered({ api, db });
+    expect((find(r, "Deployment", "api").spec as any).minReadySeconds).toBe(10);
+    expect((find(r, "Deployment", "db").spec as any).minReadySeconds).toBeUndefined();
   });
 
   it("stops Kubernetes from expanding $(...) in a command", () => {
     const r = rendered({ api: { ...api, command: ["sh", "-c", "echo $(date)"] } });
     expect((find(r, "Deployment").spec as any).template.spec.containers[0].args[2]).toBe("echo $$(date)");
+  });
+
+  it("passes a double dollar through to the command", () => {
+    expect(container(rendered({ api: { ...api, command: ["echo", "a$$b"] } }), "api").args[1]).toBe("a$$$$b");
   });
 
   it("gives the same release id for the same input", () => {

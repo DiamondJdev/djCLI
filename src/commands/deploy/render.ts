@@ -1,7 +1,7 @@
 import { createHash } from "crypto";
 import * as fs from "fs";
 import * as path from "path";
-import type { Mount, Project, Service } from "./compose.js";
+import { type Mount, type Project, type Service, volumeName } from "./compose.js";
 
 export type Item = {
   apiVersion: string;
@@ -19,13 +19,16 @@ export const RELEASE_LABEL = "dj.dev/release";
 export const SPEC_LABEL = "dj.dev/spec";
 export const SOURCE_ANNOTATION = "dj.dev/source";
 const VOLUME_SIZE = "5Gi";
-const DEFAULT_MEMORY = "512Mi";
+const MB = 1024 * 1024;
+const DEFAULT_MEMORY = 512 * MB;
+const MEMORY_REQUEST = 128 * MB;
+/** Without a healthcheck, a service has to stay up this long to count as started. */
+const STEADY_SECONDS = 10;
 const MAX_PROBE_PERIOD = 10;
 
 const hash = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 10);
-const volumeName = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-/** Kubernetes expands $(VAR) in commands. Compose doesn't. */
-const literal = (args: string[]): string[] => args.map((a) => a.split("$(").join("$$("));
+/** Kubernetes expands $(VAR) and $$ in commands. Compose doesn't. */
+const literal = (args: string[]): string[] => args.map((a) => a.split("$").join("$$"));
 
 const UNIT_SECONDS: Record<string, number> = { h: 3600, m: 60, s: 1, ms: 0.001 };
 function seconds(duration: string | undefined, fallback: number): number {
@@ -51,15 +54,15 @@ type Rendered = { volume: object; mount: object; item?: Item };
 function renderMount(service: string, m: Mount): Rendered {
   if (m.type === "volume") {
     const name = volumeName(m.source!);
-    return { volume: { name, persistentVolumeClaim: { claimName: name } }, mount: { name, mountPath: m.target } };
+    return { volume: { name, persistentVolumeClaim: { claimName: name } }, mount: { name, mountPath: m.target, readOnly: Boolean(m.read_only) } };
   }
   const file = path.posix.basename(m.target);
-  const data = { [file]: fs.readFileSync(m.source!, "utf-8") };
+  const data = { [file]: fs.readFileSync(m.source!).toString("base64") };
   const name = `${service}-${hash([m.target, data])}`;
   return {
-    volume: { name, configMap: { name, defaultMode: 0o755 } },
-    mount: { name, mountPath: m.target, subPath: file },
-    item: { apiVersion: "v1", kind: "ConfigMap", metadata: { name }, data },
+    volume: { name, secret: { secretName: name, defaultMode: 0o755 } },
+    mount: { name, mountPath: m.target, subPath: file, readOnly: true },
+    item: { apiVersion: "v1", kind: "Secret", metadata: { name }, data },
   };
 }
 
@@ -69,12 +72,13 @@ function renderService(name: string, s: Service, webPort: number | undefined, op
   const secret: Item = { apiVersion: "v1", kind: "Secret", metadata: { name: `${name}-env-${hash(env)}` }, stringData: env };
   const mounts = (s.volumes ?? []).map((m) => renderMount(name, m));
   const probe = readinessProbe(s, webPort);
+  const memory = s.mem_limit ? Number(s.mem_limit) : DEFAULT_MEMORY;
   const container = {
     name,
     image: opts.images[name] ?? s.image,
     envFrom: [{ secretRef: { name: secret.metadata.name } }],
     volumeMounts: mounts.map((m) => m.mount),
-    resources: { requests: { memory: "128Mi", cpu: "50m" }, limits: { memory: s.mem_limit ?? DEFAULT_MEMORY } },
+    resources: { requests: { memory: String(Math.min(memory, MEMORY_REQUEST)), cpu: "50m" }, limits: { memory: String(memory) } },
     ...(s.entrypoint?.length ? { command: literal(s.entrypoint) } : {}),
     ...(s.command?.length ? { args: literal(s.command) } : {}),
     ...(probe ? { readinessProbe: probe } : {}),
@@ -98,7 +102,9 @@ function renderService(name: string, s: Service, webPort: number | undefined, op
       spec: {
         replicas: 1,
         revisionHistoryLimit: 1,
-        ...(hasVolume ? { strategy: { type: "Recreate" } } : {}),
+        ...(probe && "exec" in probe ? {} : { minReadySeconds: STEADY_SECONDS }),
+        // Both spelled out: Kubernetes won't switch to Recreate while default rollingUpdate values that dj didn't set remain.
+        strategy: hasVolume ? { type: "Recreate" } : { type: "RollingUpdate", rollingUpdate: { maxSurge: 1, maxUnavailable: 0 } },
         selector: { matchLabels: { app: name } },
         template: { metadata: { labels: { app: name, [SPEC_LABEL]: hash(podSpec) } }, spec: podSpec },
       },

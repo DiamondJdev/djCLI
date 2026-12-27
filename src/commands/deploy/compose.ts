@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { repoKey } from "./config.js";
 
-export type Mount = { type: string; source?: string; target: string; read_only?: boolean };
+export type Mount = { type: string; source?: string; target: string; read_only?: boolean; volume?: { subpath?: string } };
 export type Service = {
   build?: { context: string; dockerfile?: string; target?: string };
   image?: string;
@@ -16,17 +16,23 @@ export type Service = {
   command?: string[] | null;
   entrypoint?: string[] | null;
   mem_limit?: string;
+  restart?: string;
+  container_name?: string;
+  labels?: Record<string, string>;
+  networks?: Record<string, { aliases?: string[] } | null>;
 };
+type Volume = { external?: boolean; driver?: string; driver_opts?: Record<string, string> } | null;
 /** The parts dj reads from `docker compose config --format json`, which has already checked the file. */
 export type ComposeConfig = {
   name: string;
   services?: Record<string, Service>;
-  volumes?: Record<string, unknown>;
+  volumes?: Record<string, Volume>;
   "x-dj"?: { name?: string; public?: string; port?: number };
 };
 export type Project = {
   name: string;
   services: Record<string, Service>;
+  volumes: Record<string, Volume>;
   /** The service that gets the web address. `problem` says why dj can't tell. */
   web: { service: string; port: number } | { problem: string };
 };
@@ -37,7 +43,7 @@ const LABEL_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
 const MAX_NAME = 50;
 const MAX_FILE_BYTES = 100_000;
 const RESERVED = /^(default|kube-.*)$/;
-/** Service keys dj understands, or can drop without changing how the app behaves on the server. */
+/** Service keys dj understands. checkService refuses the values of these it can't honor. */
 const SUPPORTED = new Set([
   "build", "image", "platform", "environment", "env_file", "ports", "expose", "volumes", "depends_on",
   "healthcheck", "command", "entrypoint", "mem_limit", "restart", "networks", "container_name", "labels", "profiles",
@@ -89,15 +95,45 @@ function pickWeb(services: Record<string, Service>, x: NonNullable<ComposeConfig
 export function toProject(config: ComposeConfig): Project {
   const x = config["x-dj"] ?? {};
   const services = config.services ?? {};
-  return { name: x.name ?? config.name, services, web: pickWeb(services, x) };
+  return { name: x.name ?? config.name, services, volumes: config.volumes ?? {}, web: pickWeb(services, x) };
 }
 
 function mountProblem(m: Mount): string | null {
+  if (m.type === "volume" && m.volume?.subpath) return `subpath on volume ${m.target}`;
   if (m.type === "volume") return m.source ? null : `anonymous volume ${m.target}`;
   if (m.type !== "bind" || !m.source) return `${m.type} mount ${m.target}`;
   const stat = m.read_only ? fs.statSync(m.source, { throwIfNoEntry: false }) : undefined;
   if (!m.read_only || !stat?.isFile()) return `bind mount ${m.target} (only read-only single files can be shipped)`;
   return stat.size > MAX_FILE_BYTES ? `bind mount ${m.target} is over ${MAX_FILE_BYTES / 1000} KB` : null;
+}
+
+/** The Kubernetes name of a compose volume. */
+export const volumeName = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+
+function checkVolumes(p: Project): string[] {
+  const mounted = Object.values(p.services).flatMap((s) => s.volumes ?? []).filter((m) => m.type === "volume" && m.source);
+  const names = [...new Set([...mounted.map((m) => m.source!), ...Object.keys(p.volumes)])];
+  return names.flatMap((name) => {
+    const v = p.volumes[name];
+    const twin = names.find((other) => other > name && volumeName(other) === volumeName(name));
+    return [
+      ...(LABEL_RE.test(volumeName(name)) ? [] : [`volume name "${name}" must start and end with a letter or digit`]),
+      ...(twin ? [`volumes "${twin}" and "${name}" are too alike. Rename one`] : []),
+      ...(v?.external ? [`volume "${name}" is external. The host would start with an empty one`] : []),
+      ...((v?.driver && v.driver !== "local") || !isEmpty(v?.driver_opts) ? [`volume "${name}" uses a driver or driver_opts, which the host doesn't have`] : []),
+    ];
+  });
+}
+
+/** Settings that work under compose and would quietly stop working on the host. */
+function lostSettings(name: string, s: Service): string[] {
+  const aliases = Object.values(s.networks ?? {}).flatMap((n) => n?.aliases ?? []);
+  return [
+    ...(s.restart === "no" || s.restart?.startsWith("on-failure") ? [`${name}: restart "${s.restart}" is for jobs that end. dj keeps every service running`] : []),
+    ...(s.container_name && s.container_name !== name ? [`${name}: container_name isn't reachable on the host. Use "${name}" as the address and set "container_name: !reset null"`] : []),
+    ...(aliases.length ? [`${name}: network aliases (${aliases.join(", ")}) aren't supported. Use "${name}" as the address`] : []),
+    ...(Object.keys(s.labels ?? {}).some((k) => k.startsWith("traefik.")) ? [`${name}: traefik labels aren't applied, including any login they add. Clear them with "labels: !reset {}" if that's fine`] : []),
+  ];
 }
 
 function checkService(name: string, s: Service, arch?: string): string[] {
@@ -110,6 +146,7 @@ function checkService(name: string, s: Service, arch?: string): string[] {
     ...(s.build?.target === "dev" ? [`${name}: builds the "dev" target. Set a production target in ${OVERRIDE_FILE}`] : []),
     ...(arch && s.platform && s.platform !== `linux/${arch}` ? [`${name}: is pinned to ${s.platform}, but the host is linux/${arch}`] : []),
     ...mounts.map((p) => `${name}: ${p}. Clear it with "volumes: !reset []" or "!override" in ${OVERRIDE_FILE}`),
+    ...lostSettings(name, s),
     ...oneShot.map(([dep]) => `${dep}: one-shot services aren't supported. Run that step in ${name}'s command`),
   ];
 }
@@ -121,6 +158,7 @@ export function checkProject(p: Project, arch?: string): string[] {
   return [
     ...(badName ? [`"${p.name}" can't be a project name. Set x-dj.name in ${OVERRIDE_FILE} to lowercase letters, digits and hyphens`] : []),
     ...("problem" in p.web ? [p.web.problem] : []),
+    ...checkVolumes(p),
     ...Object.entries(p.services).flatMap(([name, s]) => checkService(name, s, arch)),
   ];
 }
