@@ -1,74 +1,102 @@
-import { spawnSync } from "child_process";
 import * as os from "os";
-import { Command } from "commander";
-import { select } from "@inquirer/prompts";
+import { Command, InvalidArgumentError } from "commander";
 import chalk from "chalk";
-import { type DeployTarget, currentRepoKey, readTarget } from "./config.js";
-import { setupTarget } from "./setup.js";
+import { pickHost, readHosts, writeHost } from "./config.js";
+import { checkHost, diagnose, hasFailure, printSections } from "./doctor.js";
+import { down, logs, rollback, status } from "./manage.js";
+import { up } from "./up.js";
 
-type Sub = "status" | "now" | "log";
+type HostOption = { host?: string };
 
-export function sshArgs(t: DeployTarget, sub: Sub, tty: boolean): string[] {
-  const args = [t.host, t.command, sub];
-  if (!tty) return ["-T", "-o", "BatchMode=yes", ...args];
-  return sub === "now" ? ["-t", ...args] : args;
+const guarded =
+  <A extends unknown[]>(fn: (...args: A) => Promise<void> | void) =>
+  async (...args: A): Promise<void> => {
+    try {
+      await fn(...args);
+    } catch (err) {
+      console.error(chalk.red(`Error: ${(err as Error).message}`));
+      process.exitCode = 1;
+    }
+  };
+
+const hostFor = (o: HostOption) => pickHost(readHosts(os.homedir()), o.host);
+
+function lineCount(value: string): number {
+  if (!/^[1-9]\d{0,4}$/.test(value)) throw new InvalidArgumentError("Use a whole number from 1 to 99999.");
+  return Number(value);
 }
 
-const interactive = (): boolean => Boolean(process.stdin.isTTY && process.stdout.isTTY);
+const doctorAction = guarded(async (o: HostOption & { project: boolean }) => {
+  const { sections } = await diagnose(hostFor(o), o.project ? process.cwd() : null);
+  printSections(sections);
+  const accepted = !hasFailure(sections);
+  console.log(accepted ? chalk.green("Ready: dj deploy up will be accepted.") : chalk.red("Not ready. Fix the ✖ lines above."));
+  if (!accepted) process.exitCode = 1;
+});
 
-async function guarded(fn: () => Promise<void>): Promise<void> {
-  try {
-    await fn();
-  } catch (err) {
-    if ((err as Error).name === "ExitPromptError") return; // Ctrl+C in a prompt
-    console.error(chalk.red(`Error: ${(err as Error).message}`));
-    process.exitCode = 1;
-  }
-}
+const hostAddAction = guarded(async (name: string, o: { ssh: string; domain: string; registry: string }) => {
+  const host = pickHost({ [name]: { ssh: o.ssh, domain: o.domain, registry: o.registry } });
+  const { section } = await checkHost(host);
+  printSections([section]);
+  if (hasFailure([section])) throw new Error(`${name} was not saved. Fix the ✖ lines above.`);
+  writeHost(os.homedir(), name, { ssh: host.ssh, domain: host.domain, registry: host.registry });
+  console.log(chalk.green(`Saved ${name}.`));
+});
 
-const loadTarget = (): Promise<DeployTarget> => {
-  const home = os.homedir();
-  const key = currentRepoKey();
-  const saved = readTarget(home, key);
-  return saved ? Promise.resolve(saved) : setupTarget({ interactive: interactive(), home, key });
-};
+const hostListAction = guarded(() => {
+  const hosts = Object.entries(readHosts(os.homedir()));
+  for (const [name, h] of hosts) console.log(`${name}  ssh=${h.ssh}  domain=${h.domain}  registry=${h.registry}`);
+  if (hosts.length === 0) console.log("No hosts. Add one with: dj deploy host add");
+});
 
-function runSub(target: DeployTarget, sub: Sub): void {
-  const r = spawnSync("ssh", sshArgs(target, sub, interactive()), { stdio: "inherit" });
-  if (r.error) throw r.error;
-  process.exitCode = r.status ?? 1;
-}
-
-const passThrough = (sub: Sub) => () => guarded(async () => runSub(await loadTarget(), sub));
-
-const menuAction = () =>
-  guarded(async () => {
-    if (!interactive()) return deployCommand.outputHelp();
-    const target = await loadTarget();
-    const choice = await select<Sub | "setup">({
-      message: `Deploy on ${target.host}`,
-      choices: deployCommand.commands.map((c) => ({ value: c.name() as Sub | "setup", description: c.description() })),
-    });
-    if (choice === "setup") return setupAction({});
-    runSub(target, choice);
-  });
-
-const setupAction = (opts: { host?: string; command?: string }) =>
-  guarded(async () => {
-    await setupTarget({ ...opts, interactive: interactive(), home: os.homedir(), key: currentRepoKey() });
-  });
+const HOST_FLAG = ["--host <name>", "host to use, when you have more than one"] as const;
 
 export const deployCommand = new Command("deploy")
-  .description("Check or run this repo's deploy on its server over SSH")
-  .allowExcessArguments(false)
-  .action(menuAction);
+  .description("Host this folder's docker compose project on your own server")
+  .allowExcessArguments(false);
 
-deployCommand.command("status").description("Show what the server runs and is testing").action(passThrough("status"));
-deployCommand.command("now").description("Deploy the latest main now").action(passThrough("now"));
-deployCommand.command("log").description("Show the server's recent deploy log").action(passThrough("log"));
 deployCommand
-  .command("setup")
-  .description("Choose the SSH host and remote command for this repo")
-  .option("--host <ssh-host>", "SSH host to deploy on")
-  .option("--command <remote-command>", "deploy command on the server (default: bt-deploy)")
-  .action(setupAction);
+  .command("doctor")
+  .description("Check that this machine, the host and this project are ready to deploy")
+  .option(...HOST_FLAG)
+  .option("--no-project", "check only the machines, not this folder")
+  .action(doctorAction);
+deployCommand
+  .command("up")
+  .description("Build, ship and start this project, then print its web address")
+  .option(...HOST_FLAG)
+  .option("--dry-run", "check everything and list what would be created")
+  .option("--adopt", "take over a project of the same name deployed from another folder or repo")
+  .action(guarded((o: HostOption & { dryRun?: boolean; adopt?: boolean }) => up(hostFor(o), process.cwd(), o)));
+deployCommand
+  .command("status")
+  .description("Show the live release, its address and its containers")
+  .option(...HOST_FLAG)
+  .action(guarded((o: HostOption) => status(hostFor(o), process.cwd())));
+deployCommand
+  .command("logs [service]")
+  .description("Show recent logs of one service, or all of them")
+  .option(...HOST_FLAG)
+  .option("--tail <lines>", "lines per service", lineCount, 100)
+  .action(guarded((service: string | undefined, o: HostOption & { tail: number }) => logs(hostFor(o), process.cwd(), service, o.tail)));
+deployCommand
+  .command("rollback")
+  .description("Go back to the release before this one")
+  .option(...HOST_FLAG)
+  .action(guarded((o: HostOption) => rollback(hostFor(o), process.cwd())));
+deployCommand
+  .command("down")
+  .description("Stop this project and keep its data")
+  .option(...HOST_FLAG)
+  .option("--delete-data", "also erase its volumes and databases for good")
+  .action(guarded((o: HostOption & { deleteData?: boolean }) => down(hostFor(o), process.cwd(), Boolean(o.deleteData))));
+
+const hostCommand = deployCommand.command("host").description("Add or list the servers dj can deploy to");
+hostCommand
+  .command("add <name>")
+  .description("Check a k3s server and save it")
+  .requiredOption("--ssh <host>", "SSH host with passwordless sudo")
+  .requiredOption("--domain <domain>", "domain whose subdomains reach the server")
+  .requiredOption("--registry <host:port>", "image registry this machine pushes to and the server pulls from")
+  .action(hostAddAction);
+hostCommand.command("list").description("List saved servers").action(hostListAction);

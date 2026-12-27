@@ -61,7 +61,7 @@ djCLI/
 │       ├── pm.ts                 # dj i / rm / x, package manager from the lockfile
 │       ├── deps.ts               # Update dependencies, roll back if tests fail
 │       ├── tidy.ts               # Delete merged branches, prune worktrees
-│       ├── deploy/               # dj deploy: per-repo SSH target, status/now/log pass-through
+│       ├── deploy/               # dj deploy: host a compose project on a k3s server
 │       ├── init/                 # Shared by every template (answers, target folder, cloned())
 │       └── base/                 # Generated `base` template
 ├── skills/
@@ -251,31 +251,27 @@ Fetches with `--prune`, prunes worktrees whose folders are gone, then offers to 
 dj tidy
 ```
 
-### `dj deploy [status|now|log|setup]`
+### `dj deploy [doctor|up|status|logs|rollback|down|host]`
 
-Runs the repo's deploy command on its server over SSH. `dj deploy status` becomes `ssh <host> <command> status`, and `now` and `log` work the same way. `dj` has no deploy logic of its own. The server side is a command such as `bt-deploy` from bt-assistant's deploy module.
-
-The first run in a repo asks for the SSH host (picked from `~/.ssh/config`, or typed in) and the remote command, which defaults to `bt-deploy`. It checks both over SSH and saves them in `~/.dj/config.json`, keyed by the repo's `origin` URL:
-
-```text
-$ dj deploy status
-? SSH host Other…
-? SSH host nixos
-? Remote deploy command bt-deploy
-Checking ssh nixos bt-deploy status ...
-Saved. Change it later with: dj deploy setup
-<the server's status block>
-```
-
-Later runs go straight to the server. Without a TTY, as when an agent runs it, `dj` never prompts. Pass the target as flags instead:
+Takes a project that runs locally with docker compose and hosts it on your own k3s server at `https://<name>.<domain>`. Run it from the folder with the compose file.
 
 ```bash
-dj deploy setup --host nixos --command bt-deploy
+dj deploy host add firefly --ssh firefly-pi --domain diamondjdev.me --registry firefly-pi.tail868a2f.ts.net:5443   # once
+dj deploy doctor      # would a deploy be accepted? exits 1 if not
+dj deploy up          # build, ship, start, print the address
+dj deploy status
+dj deploy logs api --tail 200
+dj deploy rollback    # one release back; databases are not rolled back
+dj deploy down        # stop it and keep its data; --delete-data erases it
 ```
 
-Run `dj deploy` with no subcommand in a terminal to get a menu of `status`, `now`, `log` and `setup`. Pick one with the arrow keys and press Enter. If the repo has no target yet, setup runs first. Without a TTY, `dj deploy` prints its help.
+**What it needs.** Locally: Docker, and SSH and registry access to the server. On the server: k3s with its bundled Traefik and local-path storage, passwordless sudo for the SSH user, and the registry listed in `/etc/rancher/k3s/registries.yaml`. `doctor` checks all of it, and `up` runs the same checks before it changes anything.
 
-`dj deploy now` gets a terminal (`ssh -t`) only when stdin and stdout are TTYs. Otherwise, deploy commands disable SSH prompts and remote terminals (`ssh -T -o BatchMode=yes`), so pipes and agents get plain output and the remote exit code. Set up SSH keys and trust the server's host key before running without a terminal.
+**`compose.deploy.yaml`.** Production differences go in this file next to your compose file. Only `dj deploy` reads it. `x-dj` sets the `name`, and the `public` service and `port` when `dj` can't tell. Source mounts, dev build targets and unsupported compose keys are refused with a message, never ignored. The [dj-deploy skill](skills/dj-deploy/SKILL.md) has an example and the full rules.
+
+**How it works.** `docker compose` reads and builds the project. `dj` pushes the images to the server's registry and applies Kubernetes objects through `ssh <host> sudo k3s kubectl`. Each project gets its own namespace, and other projects can't reach it. Env values are stored as Kubernetes Secrets. Services start in `depends_on` order. If a release doesn't start, the last good one is put back.
+
+**Limits.** Every address is public. There are no backups. Each service runs one copy, on the server you deploy to. Don't deploy the same project from two terminals at once.
 
 ### `dj type`
 

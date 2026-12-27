@@ -7,15 +7,15 @@ import chalk from "chalk";
 import packageJson from "../../package.json" with { type: "json" };
 import { compareVersions, fetchLatestVersion } from "../utils/version.js";
 
-type Status = "ok" | "warn" | "fail";
-interface Check {
+export type Status = "ok" | "warn" | "fail";
+export interface Check {
   status: Status;
   name: string;
   detail: string;
   fix?: string;
 }
 
-const c = (status: Status, name: string, detail: string, fix?: string): Check => ({ status, name, detail, fix });
+export const c = (status: Status, name: string, detail: string, fix?: string): Check => ({ status, name, detail, fix });
 
 function tryExec(cmd: string, args: string[]): string | null {
   try {
@@ -91,12 +91,16 @@ const ICONS: Record<Status, string> = {
   fail: chalk.red("✖"),
 };
 
-async function doctorAction(): Promise<void> {
-  const checks = await runChecks();
+export function printChecks(checks: Check[]): void {
   for (const k of checks) {
     console.log(`${ICONS[k.status]} ${k.name}: ${k.detail}`);
     if (k.fix && k.status !== "ok") console.log(chalk.dim(`    ${k.fix}`));
   }
+}
+
+async function doctorAction(): Promise<void> {
+  const checks = await runChecks();
+  printChecks(checks);
   if (checks.some((k) => k.status === "fail")) process.exitCode = 1;
 }
 

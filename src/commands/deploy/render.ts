@@ -1,0 +1,184 @@
+import { createHash } from "crypto";
+import * as fs from "fs";
+import * as path from "path";
+import type { Mount, Project, Service } from "./compose.js";
+
+export type Item = {
+  apiVersion: string;
+  kind: string;
+  metadata: { name: string; namespace?: string; labels?: Record<string, string>; annotations?: Record<string, string> };
+  spec?: unknown;
+  data?: Record<string, string>;
+  stringData?: Record<string, string>;
+};
+export type Release = { id: string; url: string; host: string; stages: string[][]; items: Item[] };
+export type RenderOptions = { domain: string; node: string; images: Record<string, string>; source: string };
+
+export const PROJECT_LABEL = "dj.dev/project";
+export const RELEASE_LABEL = "dj.dev/release";
+export const SPEC_LABEL = "dj.dev/spec";
+export const SOURCE_ANNOTATION = "dj.dev/source";
+const VOLUME_SIZE = "5Gi";
+const DEFAULT_MEMORY = "512Mi";
+const MAX_PROBE_PERIOD = 10;
+
+const hash = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 10);
+const volumeName = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+/** Kubernetes expands $(VAR) in commands. Compose doesn't. */
+const literal = (args: string[]): string[] => args.map((a) => a.split("$(").join("$$("));
+
+const UNIT_SECONDS: Record<string, number> = { h: 3600, m: 60, s: 1, ms: 0.001 };
+function seconds(duration: string | undefined, fallback: number): number {
+  const parts = [...(duration ?? "").matchAll(/([\d.]+)(ms|h|m|s)/g)];
+  return parts.length ? Math.max(1, Math.ceil(parts.reduce((sum, [, n, unit]) => sum + Number(n) * UNIT_SECONDS[unit], 0))) : fallback;
+}
+
+function readinessProbe(s: Service, webPort?: number): object | undefined {
+  const [kind, ...rest] = s.healthcheck?.disable ? [] : (s.healthcheck?.test ?? []);
+  if (kind === "CMD" || kind === "CMD-SHELL") {
+    return {
+      exec: { command: kind === "CMD-SHELL" ? ["sh", "-c", rest[0]] : rest },
+      periodSeconds: Math.min(MAX_PROBE_PERIOD, seconds(s.healthcheck?.interval, MAX_PROBE_PERIOD)),
+      timeoutSeconds: seconds(s.healthcheck?.timeout, 5),
+      failureThreshold: s.healthcheck?.retries ?? 3,
+    };
+  }
+  return webPort ? { tcpSocket: { port: webPort }, periodSeconds: 2 } : undefined;
+}
+
+type Rendered = { volume: object; mount: object; item?: Item };
+
+function renderMount(service: string, m: Mount): Rendered {
+  if (m.type === "volume") {
+    const name = volumeName(m.source!);
+    return { volume: { name, persistentVolumeClaim: { claimName: name } }, mount: { name, mountPath: m.target } };
+  }
+  const file = path.posix.basename(m.target);
+  const data = { [file]: fs.readFileSync(m.source!, "utf-8") };
+  const name = `${service}-${hash([m.target, data])}`;
+  return {
+    volume: { name, configMap: { name, defaultMode: 0o755 } },
+    mount: { name, mountPath: m.target, subPath: file },
+    item: { apiVersion: "v1", kind: "ConfigMap", metadata: { name }, data },
+  };
+}
+
+function renderService(name: string, s: Service, webPort: number | undefined, opts: RenderOptions): Item[] {
+  const env = Object.fromEntries(Object.entries(s.environment ?? {}).flatMap(([k, v]) => (v === null ? [] : [[k, String(v)]])));
+  // Named after its content: a changed value restarts the pod, and the old release keeps its own copy.
+  const secret: Item = { apiVersion: "v1", kind: "Secret", metadata: { name: `${name}-env-${hash(env)}` }, stringData: env };
+  const mounts = (s.volumes ?? []).map((m) => renderMount(name, m));
+  const probe = readinessProbe(s, webPort);
+  const container = {
+    name,
+    image: opts.images[name] ?? s.image,
+    envFrom: [{ secretRef: { name: secret.metadata.name } }],
+    volumeMounts: mounts.map((m) => m.mount),
+    resources: { requests: { memory: "128Mi", cpu: "50m" }, limits: { memory: s.mem_limit ?? DEFAULT_MEMORY } },
+    ...(s.entrypoint?.length ? { command: literal(s.entrypoint) } : {}),
+    ...(s.command?.length ? { args: literal(s.command) } : {}),
+    ...(probe ? { readinessProbe: probe } : {}),
+  };
+  const podSpec = {
+    // Images and volumes live on the machine dj checked, so pods stay on it.
+    nodeSelector: { "kubernetes.io/hostname": opts.node },
+    automountServiceAccountToken: false,
+    enableServiceLinks: false,
+    containers: [container],
+    volumes: [...new Map(mounts.map((m) => [JSON.stringify(m.volume), m.volume])).values()],
+  };
+  const hasVolume = (s.volumes ?? []).some((m) => m.type === "volume");
+  return [
+    secret,
+    ...mounts.flatMap((m) => (m.item ? [m.item] : [])),
+    {
+      apiVersion: "apps/v1",
+      kind: "Deployment",
+      metadata: { name },
+      spec: {
+        replicas: 1,
+        revisionHistoryLimit: 1,
+        ...(hasVolume ? { strategy: { type: "Recreate" } } : {}),
+        selector: { matchLabels: { app: name } },
+        template: { metadata: { labels: { app: name, [SPEC_LABEL]: hash(podSpec) } }, spec: podSpec },
+      },
+    },
+    {
+      // Headless: the name resolves to the pod, so any port works between services, as in compose.
+      apiVersion: "v1",
+      kind: "Service",
+      metadata: { name },
+      spec: { clusterIP: "None", selector: { app: name }, ...(webPort ? { ports: [{ name: "web", port: webPort }] } : {}) },
+    },
+  ];
+}
+
+function claims(p: Project): Item[] {
+  const sources = Object.values(p.services).flatMap((s) => (s.volumes ?? []).filter((m) => m.type === "volume").map((m) => volumeName(m.source!)));
+  return [...new Set(sources)].map((name) => ({
+    apiVersion: "v1",
+    kind: "PersistentVolumeClaim",
+    metadata: { name },
+    spec: { accessModes: ["ReadWriteOnce"], resources: { requests: { storage: VOLUME_SIZE } } },
+  }));
+}
+
+const networkPolicy: Item = {
+  apiVersion: "networking.k8s.io/v1",
+  kind: "NetworkPolicy",
+  metadata: { name: "project-only" },
+  spec: {
+    podSelector: {},
+    policyTypes: ["Ingress"],
+    ingress: [{ from: [{ podSelector: {} }, { namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "kube-system" } } }] }],
+  },
+};
+
+const ingress = (name: string, host: string, web: { service: string; port: number }): Item => ({
+  apiVersion: "networking.k8s.io/v1",
+  kind: "Ingress",
+  metadata: { name },
+  spec: {
+    ingressClassName: "traefik",
+    rules: [{ host, http: { paths: [{ path: "/", pathType: "Prefix", backend: { service: { name: web.service, port: { number: web.port } } } }] } }],
+  },
+});
+
+/** Groups services so each one starts after everything in its depends_on. */
+function startOrder(services: Record<string, Service>): string[][] {
+  const stages: string[][] = [];
+  let left = Object.keys(services);
+  while (left.length) {
+    const ready = left.filter((n) => !Object.keys(services[n].depends_on ?? {}).some((d) => left.includes(d)));
+    if (!ready.length) throw new Error(`depends_on loops between ${left.join(", ")}`);
+    stages.push(ready);
+    left = left.filter((n) => !ready.includes(n));
+  }
+  return stages;
+}
+
+/** Turns a project that passed checkProject into Kubernetes objects. The namespace comes first. */
+export function render(p: Project, opts: RenderOptions): Release {
+  if ("problem" in p.web) throw new Error(p.web.problem);
+  const web = p.web;
+  const host = `${p.name}.${opts.domain}`;
+  const body = [
+    networkPolicy,
+    ...claims(p),
+    ...Object.entries(p.services).flatMap(([name, s]) => renderService(name, s, name === web.service ? web.port : undefined, opts)),
+    ingress(p.name, host, web),
+  ];
+  const id = hash(body);
+  const labels = { [PROJECT_LABEL]: p.name, [RELEASE_LABEL]: id };
+  const namespace: Item = {
+    apiVersion: "v1",
+    kind: "Namespace",
+    metadata: {
+      name: p.name,
+      labels: { [PROJECT_LABEL]: p.name, "pod-security.kubernetes.io/enforce": "baseline" },
+      annotations: { [SOURCE_ANNOTATION]: opts.source },
+    },
+  };
+  const items = body.map((i) => ({ ...i, metadata: { ...i.metadata, namespace: p.name, labels } }));
+  return { id, url: `https://${host}`, host, stages: startOrder(p.services), items: [namespace, ...items] };
+}
