@@ -1,7 +1,7 @@
 import * as os from "os";
 import { Command, InvalidArgumentError } from "commander";
 import chalk from "chalk";
-import { pickHost, readHosts, writeHost } from "./config.js";
+import { pickHost, readHosts, validateHost, writeHost } from "./config.js";
 import { checkHost, diagnose, hasFailure, printSections } from "./doctor.js";
 import { down, logs, rollback, status } from "./manage.js";
 import { up } from "./up.js";
@@ -35,11 +35,12 @@ const doctorAction = guarded(async (o: HostOption & { project: boolean }) => {
 });
 
 const hostAddAction = guarded(async (name: string, o: { ssh: string; domain: string; registry: string }) => {
-  const host = pickHost({ [name]: { ssh: o.ssh, domain: o.domain, registry: o.registry } });
-  const { section } = await checkHost(host);
+  // Checked before ssh sees any of it.
+  const config = validateHost(name, { ssh: o.ssh, domain: o.domain, registry: o.registry });
+  const { section } = await checkHost({ name, ...config });
   printSections([section]);
   if (hasFailure([section])) throw new Error(`${name} was not saved. Fix the ✖ lines above.`);
-  writeHost(os.homedir(), name, { ssh: host.ssh, domain: host.domain, registry: host.registry });
+  writeHost(os.homedir(), name, config);
   console.log(chalk.green(`Saved ${name}.`));
 });
 

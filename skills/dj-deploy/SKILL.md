@@ -49,6 +49,7 @@ services:
 - Read-only single files, such as a database init script, are shipped. Folders and writable mounts are not.
 - Each service gets 512 MB of memory. Raise it with `mem_limit: 1g`.
 - One-shot services, such as migrations, aren't supported. Run them in the app's `command` before it starts.
+- A service gets 2 minutes to become ready. Set `healthcheck.start_period` if it needs longer, such as for migrations.
 - The build runs on Linux, where file names are case-sensitive. An import that works on a Mac can fail there.
 
 ## Other commands

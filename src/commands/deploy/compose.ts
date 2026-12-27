@@ -12,7 +12,7 @@ export type Service = {
   ports?: { target: number }[];
   volumes?: Mount[];
   depends_on?: Record<string, { condition?: string }>;
-  healthcheck?: { test?: string[]; interval?: string; timeout?: string; retries?: number; disable?: boolean };
+  healthcheck?: { test?: string[]; interval?: string; timeout?: string; retries?: number; start_period?: string; disable?: boolean };
   command?: string[] | null;
   entrypoint?: string[] | null;
   mem_limit?: string;
@@ -40,8 +40,11 @@ export type Project = {
 const BASE_FILES = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"];
 export const OVERRIDE_FILE = "compose.deploy.yaml";
 const LABEL_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
+const SERVICE_RE = /^[a-z]([a-z0-9-]*[a-z0-9])?$/;
 const MAX_NAME = 50;
 const MAX_FILE_BYTES = 100_000;
+/** A release is recorded in one Kubernetes Secret, which holds at most 1 MiB. */
+const MAX_TOTAL_BYTES = 400_000;
 const RESERVED = /^(default|kube-.*)$/;
 /** Service keys dj understands. checkService refuses the values of these it can't honor. */
 const SUPPORTED = new Set([
@@ -141,7 +144,7 @@ function checkService(name: string, s: Service, arch?: string): string[] {
   const oneShot = Object.entries(s.depends_on ?? {}).filter(([, d]) => d.condition === "service_completed_successfully");
   const mounts = (s.volumes ?? []).map(mountProblem).filter((p) => p !== null);
   return [
-    ...(LABEL_RE.test(name) && name.length <= MAX_NAME ? [] : [`${name}: use only lowercase letters, digits and hyphens in the service name`]),
+    ...(SERVICE_RE.test(name) && name.length <= MAX_NAME ? [] : [`${name}: use only lowercase letters, digits and hyphens in the service name, and start with a letter`]),
     ...unsupported.map((k) => `${name}: "${k}" is not supported`),
     ...(s.build?.target === "dev" ? [`${name}: builds the "dev" target. Set a production target in ${OVERRIDE_FILE}`] : []),
     ...(arch && s.platform && s.platform !== `linux/${arch}` ? [`${name}: is pinned to ${s.platform}, but the host is linux/${arch}`] : []),
@@ -149,6 +152,12 @@ function checkService(name: string, s: Service, arch?: string): string[] {
     ...lostSettings(name, s),
     ...oneShot.map(([dep]) => `${dep}: one-shot services aren't supported. Run that step in ${name}'s command`),
   ];
+}
+
+function checkFileTotal(p: Project): string[] {
+  const files = Object.values(p.services).flatMap((s) => s.volumes ?? []).filter((m) => m.type === "bind" && m.source);
+  const total = files.reduce((sum, m) => sum + (fs.statSync(m.source!, { throwIfNoEntry: false })?.size ?? 0), 0);
+  return total > MAX_TOTAL_BYTES ? [`mounted files may be ${MAX_TOTAL_BYTES / 1000} KB in total. Copy them into the image instead`] : [];
 }
 
 /** Every reason this project can't be deployed, so an agent can fix them in one pass. */
@@ -159,6 +168,7 @@ export function checkProject(p: Project, arch?: string): string[] {
     ...(badName ? [`"${p.name}" can't be a project name. Set x-dj.name in ${OVERRIDE_FILE} to lowercase letters, digits and hyphens`] : []),
     ...("problem" in p.web ? [p.web.problem] : []),
     ...checkVolumes(p),
+    ...checkFileTotal(p),
     ...Object.entries(p.services).flatMap(([name, s]) => checkService(name, s, arch)),
   ];
 }

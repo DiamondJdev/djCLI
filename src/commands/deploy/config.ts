@@ -22,7 +22,7 @@ export function repoKey(remoteUrl: string): string {
     .replace(/\/+$/, "");
 }
 
-function validateHost(name: string, h: HostConfig): HostConfig {
+export function validateHost(name: string, h: HostConfig): HostConfig {
   const checks: [string, unknown, RegExp][] = [
     ["host name", name, NAME_RE],
     ["ssh host", h?.ssh, SSH_RE],

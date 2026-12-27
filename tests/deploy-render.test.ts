@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { checkProject, toProject, type ComposeConfig, type Service } from "../src/commands/deploy/compose.js";
-import { render } from "../src/commands/deploy/render.js";
+import { namespaceFor, render } from "../src/commands/deploy/render.js";
 
 const DOMAIN = "diamondjdev.me";
 const api: Service = { build: { context: "/x" }, ports: [{ target: 5200 }], environment: { SECRET: 'a$b"c' } };
@@ -26,7 +26,6 @@ const rendered = (services: Record<string, Service>, extra: Partial<ComposeConfi
     domain: DOMAIN,
     node: "firefly-pi",
     images: { api: "reg/dj/demo-api:1" },
-    source: "github.com/x/y",
   });
 const find = (r: ReturnType<typeof render>, kind: string, name?: RegExp | string) =>
   r.items.find((i) => i.kind === kind && (!name || i.metadata.name.match(name)))!;
@@ -48,6 +47,7 @@ describe("checkProject", () => {
     ["privileged", { api: { ...api, privileged: true } as Service }, /"privileged" is not supported/],
     ["other platform", { api, db: { ...db, platform: "linux/amd64" } }, /linux\/amd64/],
     ["bad service name", { api, my_db: db }, /my_db.*letters, digits and hyphens/],
+    ["service name starting with a digit", { "2fa": api }, /2fa.*start with a letter/],
     ["no services", {}, /no services/i],
     ["one-shot job", { api: { ...api, depends_on: { db: { condition: "service_completed_successfully" } } }, db }, /db: one-shot/],
     ["several candidates", { api, web: api }, /which service is public.*api, web.*x-dj/],
@@ -72,6 +72,15 @@ describe("checkProject", () => {
   it.each(["default", "kube-system", "My_App", "a.b"])("refuses the project name %s", (name) =>
     expect(problems({ api }, { "x-dj": { name } })).toMatch(/name/));
 
+  it("refuses more shipped files than a release record can hold", () => {
+    const volumes = Array.from({ length: 5 }, (_, n) => {
+      const source = path.join(dir, `big${n}`);
+      fs.writeFileSync(source, Buffer.alloc(90_000));
+      return { type: "bind" as const, source, target: `/f${n}`, read_only: true };
+    });
+    expect(problems({ api: { ...api, volumes } })).toMatch(/400 KB in total/);
+  });
+
   it("lets x-dj settle the public service and port", () =>
     expect(problems({ api, web: { ...api, ports: [{ target: 1 }, { target: 2 }] } }, { "x-dj": { public: "web", port: 2 } })).toBe(""));
 
@@ -84,8 +93,8 @@ describe("checkProject", () => {
 describe("render", () => {
   it("puts every object in the project's own namespace, never default", () => {
     const r = rendered({ api, db });
-    expect(find(r, "Namespace").metadata.name).toBe("demo");
-    for (const i of r.items.filter((i) => i.kind !== "Namespace")) expect(i.metadata.namespace).toBe("demo");
+    expect(namespaceFor("demo", "github.com/x/y").metadata.name).toBe("demo");
+    for (const i of r.items) expect(i.metadata.namespace).toBe("demo");
   });
 
   it("routes only the public service to one hostname", () => {
@@ -93,7 +102,8 @@ describe("render", () => {
     expect(r.items.filter((i) => i.kind === "Ingress")).toHaveLength(1);
     const rule = (find(r, "Ingress").spec as any).rules[0];
     expect(rule.host).toBe("demo.diamondjdev.me");
-    expect(rule.http.paths[0].backend.service).toEqual({ name: "api", port: { number: 5200 } });
+    expect(rule.http.paths[0].backend.service).toEqual({ name: "dj-web", port: { number: 5200 } });
+    expect(find(r, "Service", "dj-web").spec).toEqual({ selector: { app: "api" }, ports: [{ port: 5200 }] });
     expect(r.url).toBe("https://demo.diamondjdev.me");
   });
 
@@ -160,6 +170,23 @@ describe("render", () => {
   it("stops Kubernetes from expanding $(...) in a command", () => {
     const r = rendered({ api: { ...api, command: ["sh", "-c", "echo $(date)"] } });
     expect((find(r, "Deployment").spec as any).template.spec.containers[0].args[2]).toBe("echo $$(date)");
+  });
+
+  it("restarts what depends on a changed service, since it may have cached the old address", () => {
+    const stack = (e: string) => rendered({ api: { ...api, environment: { E: e }, depends_on: { db: {} } }, db, proxy: { ...db, depends_on: { api: {} } } });
+    const pod = (e: string, name: string) => (find(stack(e), "Deployment", name).spec as any).template.metadata.labels;
+    expect(pod("1", "proxy")).not.toEqual(pod("2", "proxy"));
+    expect(pod("1", "db")).toEqual(pod("2", "db"));
+  });
+
+  it("clears the image's entrypoint when compose does", () => {
+    const c = container(rendered({ api: { ...api, entrypoint: [], command: ["node", "x.js"] } }), "api");
+    expect(c.command).toEqual(["node", "x.js"]);
+    expect(c.args).toBeUndefined();
+  });
+
+  it("carries the healthcheck's start period", () => {
+    expect(rendered({ api, db: { ...db, healthcheck: { ...db.healthcheck, start_period: "5m0s" } } }).startSeconds).toEqual({ api: 0, db: 300 });
   });
 
   it("passes a double dollar through to the command", () => {

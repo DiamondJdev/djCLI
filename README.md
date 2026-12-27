@@ -269,7 +269,7 @@ dj deploy down        # stop it and keep its data; --delete-data erases it
 
 **`compose.deploy.yaml`.** Production differences go in this file next to your compose file. Only `dj deploy` reads it. `x-dj` sets the `name`, and the `public` service and `port` when `dj` can't tell. Source mounts, dev build targets and unsupported compose keys are refused with a message, never ignored. The [dj-deploy skill](skills/dj-deploy/SKILL.md) has an example and the full rules.
 
-**How it works.** `docker compose` reads and builds the project. `dj` pushes the images to the server's registry and applies Kubernetes objects through `ssh <host> sudo k3s kubectl`. Each project gets its own namespace, and other projects can't reach it. Env values are stored as Kubernetes Secrets. Services start in `depends_on` order. If a release doesn't start, the last good one is put back.
+**How it works.** `docker compose` reads and builds the project. `dj` pushes the images to the server's registry and applies Kubernetes objects through `ssh <host> sudo k3s kubectl`. Each project gets its own namespace, and other projects can't reach it. Env values are stored as Kubernetes Secrets. Services start in `depends_on` order, and restart when something they depend on changes. If a release doesn't start, the last good one is put back.
 
 **Limits.** Every address is public. There are no backups. Each service runs one copy, on the server you deploy to. Don't deploy the same project from two terminals at once.
 

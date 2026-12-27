@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { pickHost, readHosts, repoKey, writeHost } from "../src/commands/deploy/config.js";
+import { pickHost, readHosts, repoKey, validateHost, writeHost } from "../src/commands/deploy/config.js";
 
 const firefly = { ssh: "firefly-pi", domain: "diamondjdev.me", registry: "firefly-pi.example.ts.net:5443" };
 let home: string;
@@ -45,7 +45,7 @@ describe("hosts", () => {
     { ...firefly, ssh: "a;b" },
     { ...firefly, domain: "not a domain" },
     { ...firefly, registry: "https://x/y" },
-  ])("rejects unsafe values: %j", (h) => expect(() => writeHost(home, "firefly", h)).toThrow(/Invalid/));
+  ])("rejects unsafe values: %j", (h) => expect(() => validateHost("firefly", h)).toThrow(/Invalid/));
 
   it("picks the only host, and asks which when there are several", () => {
     expect(() => pickHost({})).toThrow(/dj deploy host add/);

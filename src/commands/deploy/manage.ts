@@ -1,5 +1,5 @@
 import chalk from "chalk";
-import { getJson, kubectl } from "./cluster.js";
+import { getJson, kubectl, remote } from "./cluster.js";
 import { loadCompose, projectSource, toProject } from "./compose.js";
 import type { Host } from "./config.js";
 import { checkOwnership } from "./doctor.js";
@@ -30,12 +30,18 @@ export async function status(host: Host, dir: string): Promise<void> {
 }
 
 export function logs(host: Host, dir: string, service: string | undefined, tail: number): void {
-  const { name, current } = deployed(host, dir);
-  const target = service ? [`deployment/${service}`] : ["-l", "app", "--prefix", "--max-log-requests=50"];
-  if (service?.startsWith("-") || (service && current && !current.stages.flat().includes(service))) {
-    throw new Error(`No service "${service}". Services: ${current?.stages.flat().join(", ") ?? "unknown"}`);
+  const { name } = deployed(host, dir);
+  const pods = getJson<{ items: { metadata: { name: string; labels?: Record<string, string> } }[] }>(host, ["pods", "-n", name])?.items ?? [];
+  const services = [...new Set(pods.map((p) => p.metadata.labels?.app))].join(", ");
+  const wanted = pods.filter((p) => !service || p.metadata.labels?.app === service);
+  if (wanted.length === 0) throw new Error(service ? `No containers for "${service}". Running services: ${services || "none"}` : `${name} has no containers.`);
+  for (const pod of wanted) {
+    // One at a time: a container that hasn't started must not hide the others.
+    const r = remote(host, ["sudo", "-n", "k3s", "kubectl", "logs", "-n", name, pod.metadata.name, `--tail=${tail}`]);
+    console.log(chalk.bold(`== ${pod.metadata.name}`));
+    process.stdout.write(r.stdout);
+    if (r.status !== 0) console.log(chalk.yellow(r.stderr.trim()));
   }
-  process.stdout.write(kubectl(host, ["logs", "-n", name, ...target, `--tail=${tail}`]));
 }
 
 export async function rollback(host: Host, dir: string): Promise<void> {

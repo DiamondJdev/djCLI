@@ -1,6 +1,6 @@
 import { type Host } from "./config.js";
 import { getJson, kubectl, UnreachableError } from "./cluster.js";
-import { type Item, PROJECT_LABEL, type Release, RELEASE_LABEL, SPEC_LABEL } from "./render.js";
+import { type Item, PROJECT_LABEL, type Release, RELEASE_LABEL, SPEC_LABEL, WEB_SERVICE } from "./render.js";
 
 type KubeObject = {
   kind: string;
@@ -67,8 +67,9 @@ export function rolloutState(objects: KubeObject[], services: string[]): Rollout
   return { state: "waiting", running: containers.filter((c) => c.status.state?.running).map((c) => c.service) };
 }
 
-async function waitFor(host: Host, project: string, services: string[]): Promise<Exclude<RolloutState, { state: "waiting" }>> {
+async function waitFor(host: Host, project: string, services: string[], startSeconds: Record<string, number>): Promise<Exclude<RolloutState, { state: "waiting" }>> {
   const began = Date.now();
+  const limitMs = (service: string) => START_LIMIT_MS + startSeconds[service] * 1000;
   let runningSince: Record<string, number> = {};
   while (Date.now() - began < PULL_LIMIT_MS) {
     try {
@@ -76,8 +77,8 @@ async function waitFor(host: Host, project: string, services: string[]): Promise
       const now = rolloutState(list?.items ?? [], services);
       if (now.state !== "waiting") return now;
       runningSince = Object.fromEntries(now.running.map((s) => [s, runningSince[s] ?? Date.now()]));
-      const stuck = now.running.find((s) => Date.now() - runningSince[s] > START_LIMIT_MS);
-      if (stuck) return { state: "failed", service: stuck, reason: `didn't become ready within ${START_LIMIT_MS / 60_000} minutes of starting` };
+      const stuck = now.running.find((s) => Date.now() - runningSince[s] > limitMs(s));
+      if (stuck) return { state: "failed", service: stuck, reason: `didn't become ready within ${Math.round(limitMs(stuck) / 1000)} seconds of starting. If it needs longer, set healthcheck.start_period` };
     } catch (err) {
       if (!(err instanceof UnreachableError)) throw err; // a dropped connection doesn't stop the rollout
     }
@@ -86,7 +87,7 @@ async function waitFor(host: Host, project: string, services: string[]): Promise
   return { state: "failed", service: services[0], reason: `didn't start within ${PULL_LIMIT_MS / 60_000} minutes` };
 }
 
-function apply(host: Host, items: Item[], namespace?: string): void {
+export function apply(host: Host, items: Item[], namespace?: string): void {
   if (items.length === 0) return;
   const list = JSON.stringify({ apiVersion: "v1", kind: "List", items });
   // With -n, kubectl refuses any object that names another namespace.
@@ -96,14 +97,16 @@ function apply(host: Host, items: Item[], namespace?: string): void {
 /** Applies a release in start order, then removes what it no longer has. Volumes are never removed. */
 async function activate(host: Host, project: string, r: Release, log: (message: string) => void): Promise<RolloutState> {
   const isPod = (i: Item) => i.kind === "Deployment";
-  apply(host, r.items.filter((i) => i.kind === "Namespace"));
-  apply(host, r.items.filter((i) => i.kind !== "Namespace" && !isPod(i)), project);
+  // Visitors stay on the old release until the new one runs.
+  const isWeb = (i: Item) => i.kind === "Ingress" || i.metadata.name === WEB_SERVICE;
+  apply(host, r.items.filter((i) => !isPod(i) && !isWeb(i)), project);
   for (const stage of r.stages) {
     log(`Starting ${stage.join(", ")} ...`);
     apply(host, r.items.filter((i) => isPod(i) && stage.includes(i.metadata.name)), project);
-    const result = await waitFor(host, project, stage);
+    const result = await waitFor(host, project, stage, r.startSeconds);
     if (result.state === "failed") return result;
   }
+  apply(host, r.items.filter(isWeb), project);
   const old = `${PROJECT_LABEL}=${project},${RELEASE_LABEL}!=${r.id}`;
   kubectl(host, ["delete", PRUNED_KINDS, "-n", project, "-l", old, "--ignore-not-found"]);
   return { state: "ready" };

@@ -13,7 +13,7 @@ import { replaceRelease } from "../src/commands/deploy/rollout.js";
 const host = { name: "h", ssh: "h", domain: "x.me", registry: "r:1" };
 const release = (image: string) =>
   render(toProject({ name: "demo", services: { web: { build: { context: "/x" }, ports: [{ target: 1 }] } } }), {
-    domain: "x.me", node: "n", source: "s", images: { web: image },
+    domain: "x.me", node: "n", images: { web: image },
   });
 const good = release("good");
 const bad = release("bad");
@@ -50,6 +50,16 @@ describe("replaceRelease", () => {
   it("says so when the live release doesn't come back", async () => {
     reject = () => true;
     await expect(replaceRelease(host, "demo", bad, good, () => {})).rejects.toThrow(/didn't come back/);
+  });
+
+  it("moves the web address only once the new release runs", async () => {
+    const order: string[] = [];
+    vi.mocked(kubectl).mockImplementation((_h, args, input) => {
+      if (args[0] === "apply") order.push(...JSON.parse(input!).items.map((i: { kind: string; metadata: { name: string } }) => `${i.kind} ${i.metadata.name}`));
+      return "";
+    });
+    await replaceRelease(host, "demo", bad, good, () => {});
+    expect(order.slice(-3)).toEqual(["Deployment web", "Service dj-web", "Ingress demo"]);
   });
 
   it("finishes quietly when the new release starts", async () => {

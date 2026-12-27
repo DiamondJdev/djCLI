@@ -4,8 +4,8 @@ import chalk from "chalk";
 import type { ComposeConfig } from "./compose.js";
 import type { Host } from "./config.js";
 import { diagnose, hasFailure, isUnrouted, printSections } from "./doctor.js";
-import { render } from "./render.js";
-import { currentRelease, recordRelease, replaceRelease } from "./rollout.js";
+import { namespaceFor, render } from "./render.js";
+import { apply, currentRelease, recordRelease, replaceRelease } from "./rollout.js";
 
 const URL_TRIES = 10;
 const URL_WAIT_MS = 3000;
@@ -50,25 +50,26 @@ function buildAndPush(host: Host, name: string, raw: ComposeConfig, arch: string
   );
 }
 
-export async function urlStatus(url: string): Promise<{ up: boolean; detail: string }> {
+export async function urlStatus(url: string): Promise<{ up: boolean; detail: string; maybeUnrouted: boolean }> {
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(8000), redirect: "manual" });
-    const unrouted = await isUnrouted(res);
-    return { up: res.status < 500 && !unrouted, detail: unrouted ? "404, not routed yet" : String(res.status) };
+    // A Go app's own 404 looks the same as Traefik's, so this is a "maybe", not a failure.
+    return { up: res.status < 500, detail: String(res.status), maybeUnrouted: await isUnrouted(res) };
   } catch (err) {
-    return { up: false, detail: (err as Error).message };
+    return { up: false, detail: (err as Error).message, maybeUnrouted: false };
   }
 }
 
-async function waitForUrl(url: string): Promise<void> {
-  let last = "";
+/** Returns the status the address answers with. */
+async function waitForUrl(url: string): Promise<string> {
+  let last = { up: false, detail: "", maybeUnrouted: false };
   for (let i = 0; i < URL_TRIES; i++) {
-    const { up, detail } = await urlStatus(url);
-    if (up) return;
-    last = detail;
+    last = await urlStatus(url);
+    if (last.up && !last.maybeUnrouted) return last.detail;
     await new Promise((resolve) => setTimeout(resolve, URL_WAIT_MS));
   }
-  throw new Error(`The app is running, but ${url} doesn't answer (${last}). Run: dj deploy doctor`);
+  if (last.up) return last.detail; // routed long ago, so this 404 is the app's own
+  throw new Error(`The app is running, but ${url} doesn't answer (${last.detail}). Run: dj deploy doctor`);
 }
 
 export async function up(host: Host, dir: string, opts: { dryRun?: boolean; adopt?: boolean }): Promise<void> {
@@ -80,7 +81,7 @@ export async function up(host: Host, dir: string, opts: { dryRun?: boolean; adop
   if (hasFailure(sections) || !facts || !loaded) throw new Error("Not deployed. Fix the ✖ lines above and run it again.");
 
   const { raw, project, source } = loaded;
-  const base = { domain: host.domain, node: facts.node, source };
+  const base = { domain: host.domain, node: facts.node };
   if (opts.dryRun) {
     const { items, url } = render(project, { ...base, images: {} });
     console.log(`Would deploy ${url}\n${items.map((i) => `  ${i.kind} ${i.metadata.name}`).join("\n")}`);
@@ -89,10 +90,11 @@ export async function up(host: Host, dir: string, opts: { dryRun?: boolean; adop
 
   const images = buildAndPush(host, project.name, raw, facts.arch);
   const release = render(project, { ...base, images });
+  apply(host, [namespaceFor(project.name, source)]);
   const last = currentRelease(host, project.name);
   await replaceRelease(host, project.name, release, last, log);
   // Deploying the same release twice must not lose the one to roll back to.
   if (last?.id !== release.id) recordRelease(host, project.name, { ...release, at: new Date().toISOString() }, last);
-  await waitForUrl(release.url);
-  console.log(chalk.green(`Live: ${release.url} (release ${release.id})`));
+  const answer = await waitForUrl(release.url);
+  console.log(chalk.green(`Live: ${release.url} (release ${release.id}, / answers ${answer})`));
 }

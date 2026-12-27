@@ -11,13 +11,15 @@ export type Item = {
   data?: Record<string, string>;
   stringData?: Record<string, string>;
 };
-export type Release = { id: string; url: string; host: string; stages: string[][]; items: Item[] };
-export type RenderOptions = { domain: string; node: string; images: Record<string, string>; source: string };
+export type Release = { id: string; url: string; host: string; stages: string[][]; startSeconds: Record<string, number>; items: Item[] };
+export type RenderOptions = { domain: string; node: string; images: Record<string, string> };
 
 export const PROJECT_LABEL = "dj.dev/project";
 export const RELEASE_LABEL = "dj.dev/release";
 export const SPEC_LABEL = "dj.dev/spec";
 export const SOURCE_ANNOTATION = "dj.dev/source";
+/** The Service the web address points at. Separate from the per-service names, so it can switch last. */
+export const WEB_SERVICE = "dj-web";
 const VOLUME_SIZE = "5Gi";
 const MB = 1024 * 1024;
 const DEFAULT_MEMORY = 512 * MB;
@@ -66,21 +68,23 @@ function renderMount(service: string, m: Mount): Rendered {
   };
 }
 
-function renderService(name: string, s: Service, webPort: number | undefined, opts: RenderOptions): Item[] {
+function renderService(name: string, s: Service, webPort: number | undefined, dependencies: string[], opts: RenderOptions): Item[] {
   const env = Object.fromEntries(Object.entries(s.environment ?? {}).flatMap(([k, v]) => (v === null ? [] : [[k, String(v)]])));
   // Named after its content: a changed value restarts the pod, and the old release keeps its own copy.
   const secret: Item = { apiVersion: "v1", kind: "Secret", metadata: { name: `${name}-env-${hash(env)}` }, stringData: env };
   const mounts = (s.volumes ?? []).map((m) => renderMount(name, m));
   const probe = readinessProbe(s, webPort);
   const memory = s.mem_limit ? Number(s.mem_limit) : DEFAULT_MEMORY;
+  // An empty entrypoint clears the image's own, so the command takes its place.
+  const [command, args] = s.entrypoint?.length === 0 ? [s.command, null] : [s.entrypoint, s.command];
   const container = {
     name,
     image: opts.images[name] ?? s.image,
     envFrom: [{ secretRef: { name: secret.metadata.name } }],
     volumeMounts: mounts.map((m) => m.mount),
     resources: { requests: { memory: String(Math.min(memory, MEMORY_REQUEST)), cpu: "50m" }, limits: { memory: String(memory) } },
-    ...(s.entrypoint?.length ? { command: literal(s.entrypoint) } : {}),
-    ...(s.command?.length ? { args: literal(s.command) } : {}),
+    ...(command?.length ? { command: literal(command) } : {}),
+    ...(args?.length ? { args: literal(args) } : {}),
     ...(probe ? { readinessProbe: probe } : {}),
   };
   const podSpec = {
@@ -106,7 +110,7 @@ function renderService(name: string, s: Service, webPort: number | undefined, op
         // Both spelled out: Kubernetes won't switch to Recreate while default rollingUpdate values that dj didn't set remain.
         strategy: hasVolume ? { type: "Recreate" } : { type: "RollingUpdate", rollingUpdate: { maxSurge: 1, maxUnavailable: 0 } },
         selector: { matchLabels: { app: name } },
-        template: { metadata: { labels: { app: name, [SPEC_LABEL]: hash(podSpec) } }, spec: podSpec },
+        template: { metadata: { labels: { app: name, [SPEC_LABEL]: hash([podSpec, dependencies]) } }, spec: podSpec },
       },
     },
     {
@@ -114,7 +118,7 @@ function renderService(name: string, s: Service, webPort: number | undefined, op
       apiVersion: "v1",
       kind: "Service",
       metadata: { name },
-      spec: { clusterIP: "None", selector: { app: name }, ...(webPort ? { ports: [{ name: "web", port: webPort }] } : {}) },
+      spec: { clusterIP: "None", selector: { app: name } },
     },
   ];
 }
@@ -140,13 +144,33 @@ const networkPolicy: Item = {
   },
 };
 
+/** In start order, so each service knows the version of what it depends on and restarts when that changes:
+ *  a program such as nginx keeps using the address it looked up at start. */
+function renderServices(p: Project, stages: string[][], web: { service: string; port: number }, opts: RenderOptions): Item[] {
+  const versions = new Map<string, string>();
+  return stages.flat().flatMap((name) => {
+    const s = p.services[name];
+    const dependencies = Object.keys(s.depends_on ?? {}).sort().map((d) => versions.get(d) ?? "");
+    const items = renderService(name, s, name === web.service ? web.port : undefined, dependencies, opts);
+    versions.set(name, hash(items.map((i) => i.spec)));
+    return items;
+  });
+}
+
+const webService = (web: { service: string; port: number }): Item => ({
+  apiVersion: "v1",
+  kind: "Service",
+  metadata: { name: WEB_SERVICE },
+  spec: { selector: { app: web.service }, ports: [{ port: web.port }] },
+});
+
 const ingress = (name: string, host: string, web: { service: string; port: number }): Item => ({
   apiVersion: "networking.k8s.io/v1",
   kind: "Ingress",
   metadata: { name },
   spec: {
     ingressClassName: "traefik",
-    rules: [{ host, http: { paths: [{ path: "/", pathType: "Prefix", backend: { service: { name: web.service, port: { number: web.port } } } }] } }],
+    rules: [{ host, http: { paths: [{ path: "/", pathType: "Prefix", backend: { service: { name: WEB_SERVICE, port: { number: web.port } } } }] } }],
   },
 });
 
@@ -163,28 +187,33 @@ function startOrder(services: Record<string, Service>): string[][] {
   return stages;
 }
 
-/** Turns a project that passed checkProject into Kubernetes objects. The namespace comes first. */
+/** Kept out of releases: going back to an old release must not change who owns the project. */
+export const namespaceFor = (name: string, source: string): Item => ({
+  apiVersion: "v1",
+  kind: "Namespace",
+  metadata: {
+    name,
+    labels: { [PROJECT_LABEL]: name, "pod-security.kubernetes.io/enforce": "baseline" },
+    annotations: { [SOURCE_ANNOTATION]: source },
+  },
+});
+
+/** Turns a project that passed checkProject into the Kubernetes objects of one release. */
 export function render(p: Project, opts: RenderOptions): Release {
   if ("problem" in p.web) throw new Error(p.web.problem);
   const web = p.web;
+  const stages = startOrder(p.services);
   const host = `${p.name}.${opts.domain}`;
   const body = [
     networkPolicy,
     ...claims(p),
-    ...Object.entries(p.services).flatMap(([name, s]) => renderService(name, s, name === web.service ? web.port : undefined, opts)),
+    ...renderServices(p, stages, web, opts),
+    webService(web),
     ingress(p.name, host, web),
   ];
   const id = hash(body);
   const labels = { [PROJECT_LABEL]: p.name, [RELEASE_LABEL]: id };
-  const namespace: Item = {
-    apiVersion: "v1",
-    kind: "Namespace",
-    metadata: {
-      name: p.name,
-      labels: { [PROJECT_LABEL]: p.name, "pod-security.kubernetes.io/enforce": "baseline" },
-      annotations: { [SOURCE_ANNOTATION]: opts.source },
-    },
-  };
   const items = body.map((i) => ({ ...i, metadata: { ...i.metadata, namespace: p.name, labels } }));
-  return { id, url: `https://${host}`, host, stages: startOrder(p.services), items: [namespace, ...items] };
+  const startSeconds = Object.fromEntries(Object.entries(p.services).map(([name, s]) => [name, seconds(s.healthcheck?.start_period, 0)]));
+  return { id, url: `https://${host}`, host, stages, startSeconds, items };
 }
