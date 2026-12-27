@@ -59,7 +59,7 @@ export function down(host: Host, dir: string, deleteData: boolean): void {
   const volumes = getJson<{ items: { metadata: { name: string } }[] }>(host, ["pvc", "-n", name])?.items.map((v) => v.metadata.name) ?? [];
   if (deleteData || volumes.length === 0) {
     console.log(chalk.dim(`Removing ${name}. This can take a minute or two ...`));
-    kubectl(host, ["delete", "namespace", name]);
+    kubectl(host, ["delete", "namespace", name, "--ignore-not-found"]);
     console.log(`Removed ${name}${volumes.length ? ` and its data (${volumes.join(", ")})` : ""} from ${host.name}.`);
     return;
   }
